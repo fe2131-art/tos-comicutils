@@ -1,0 +1,103 @@
+# Comic Library Utilities 7.6 TOS 7 Docker application (#983).
+# Bootcheck GREEN 2026-12-20 wave145 run 5 (PASS 43/0; T1/T1r/T3/T5 gate, T4 live-dir DIAG-PASS, T2 DIAG-PASS, T6 DIAG-FAIL psutil needs /proc -- standard Docker provides it). Script: hidden_files/scripts-wave145/test_comicutils_nonroot.sh.
+# Official upstream image (allaboutduncan/comic-utils-web on Docker Hub),
+# version-pinned to the v7.6 tag for amd64 and arm64 (verified from the
+# Docker Hub API 2026-12-20: amd64 425,569,391 B, arm64 430,271,953 B,
+# index digest sha256:d9804f71aa5b4ab477bb050715b0dc72fe826d62b74533358cb7d8a148cd93fe),
+# not latest. The image is bundled unmodified. Comic Library Utilities
+# (CLU) is GPL-3.0 licensed (upstream LICENSE bundled verbatim as
+# upstream-LICENSE.txt).
+# It is a self-hosted comic library manager + web reader: organise,
+# convert (CBR to CBZ), edit and read comics, write ComicInfo.xml
+# metadata and track reading, all in one container, no external DB
+# (SQLite lives in /config). See research/terramaster-apps-983.md
+# for the full verification.
+# Non-root (65534:65534, the image's "nobody" user). The stock image has
+# no USER directive, but its entrypoint (tini + entrypoint.sh) is built
+# to survive running as a non-root user: useradd/groupadd/chown/chmod
+# failures are all guarded and it ends by running gunicorn as the
+# container user (via gosu to PUID/PGID when that works, or by direct
+# exec when gosu cannot switch users -- gosu needs root even to switch
+# to the same ids, so under user 65534:65534 the entrypoint always takes
+# its NEED_ROOT fallback branch and gunicorn still runs as uid 65534).
+# PUID/PGID are set to 65534:65534 to match the compose user. uid 65534
+# (not 1000) is load-bearing: app.py calls pwd.getpwuid(os.geteuid()) at
+# import and raises KeyError for a uid with no /etc/passwd entry, so uid
+# 1000 cannot boot at all; 65534 exists in the image passwd as "nobody"
+# (bootcheck wave145 run 3, real measurement).
+# D18 wrapper (compose entrypoint: below, byte-identical to the
+# bootcheck script's WRAPPER): probes /config writability; when the
+# review lab made /config root-owned, it redirects CONFIG_DIR (and HOME
+# + XDG_CACHE_HOME with it) to a live dir /tmp/comicutils-live/config,
+# importing any readable legacy /config contents first (cp -a + immediate
+# chmod -R u+w). /cache, /data and /downloads are fixed constants in
+# core/config.py and cannot be redirected; under D18 thumbnails degrade
+# but the app still boots and serves (bootcheck wave145 run 4: Path A
+# died at os.makedirs('/config/logs') with PermissionError).
+# UMASK=022 (upstream default 000 would make every file
+# world-writable). HOME=/config: libraries that cache under $HOME
+# (Simyan, Mokkari) fail with EACCES when gosu cannot resolve a
+# home for a uid with no passwd entry (upstream issue #396), so
+# the home is pointed at the writable config folder.
+# SECRET_KEY is deliberately unset: the app mints a random
+# provisional key on first start and persists it in the database
+# (core/config.py), so no literal secret is baked into the package.
+# FLASK_ENV=production (upstream compose says development, but the
+# image default is production).
+# The Docker socket is NOT mounted. Upstream compose mounts
+# /var/run/docker.sock:/tmp/docker.sock:ro, but no code in the
+# upstream repository opens it: the folder picker reads only
+# /proc/self/mountinfo, the docker package is not a dependency,
+# and the sock mount itself is excluded from the picker by
+# SYSTEM_DIRS (/tmp). Removing it changes nothing the picker
+# returns; /proc is read when present and degrades gracefully
+# to /data + /downloads when absent. Verified at source level in
+# research/terramaster-apps-983.md §3; the bootcheck (T5) re-checks
+# the picker with no socket mounted.
+# Volumes, all inside the TOS data folder: config holds the SQLite
+# database, settings, backups and logs; cache holds thumbnails and
+# trash; data is the comic library root; downloads is the parent
+# of the default WATCH/TARGET folders (/downloads/temp and
+# /downloads/processed). Add library folders pointing at /data in
+# the web interface after first start.
+# No login by default and no default password (implicit-owner
+# mode): set an owner password in Settings on first use; until
+# then anyone on the LAN is the owner. Plain HTTP by design; use
+# on a trusted LAN only (disclosed in all 26 languages).
+# The image has no HEALTHCHECK of its own, so the healthcheck
+# below probes the app's own GET /health (app.py, 200 with
+# {"status": "healthy"}). wget is installed in the image; curl
+# is not, so the exec form uses wget, not curl or CMD-SHELL.
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: allaboutduncan/comic-utils-web:v7.6
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "65534:65534"
+    entrypoint: ["/bin/sh", "-c", "set -e; C=/config; AV=/tmp/comicutils-live; if touch \"$$C/.clu-write-test\" 2>/dev/null; then rm -f \"$$C/.clu-write-test\"; else echo \"[wrapper] $$C not writable, using live dir\"; mkdir -p \"$$AV/config\"; if [ -d \"$$C\" ]; then cp -a \"$$C/.\" \"$$AV/config/\" 2>/dev/null || true; chmod -R u+w \"$$AV/config\" 2>/dev/null || true; fi; export CONFIG_DIR=\"$$AV/config\"; export HOME=\"$$AV/config\"; export XDG_CACHE_HOME=\"$$AV/config/.cache\"; fi; cd /app; exec /usr/bin/tini -- /usr/local/bin/entrypoint.sh gunicorn -w 1 --threads 8 -b 0.0.0.0:5577 --timeout 120 app:app"]
+    ports:
+      - "19598:5577"
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/config
+      - /Volume1/DockerAppData/__APP_ID__/cache:/cache
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+      - /Volume1/DockerAppData/__APP_ID__/downloads:/downloads
+    environment:
+      - PUID=65534
+      - PGID=65534
+      - UMASK=022
+      - HOME=/config
+      - FLASK_ENV=production
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:5577/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+x-app-meta:
+  web:
+    port: 19598
+    protocol: http
